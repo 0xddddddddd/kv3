@@ -26,6 +26,7 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#include <cstring>
 #include <span>
 
 // ============================================================
@@ -510,6 +511,10 @@ namespace KeyValue3
 			return (*this)[static_cast<std::size_t>(index)];
 		}
 
+		// Typed extraction: get<bool/int/double/string/vector<T>/UserStruct>().
+		// UserStruct requires a matching from_kv3(const KVObject&, T&) (via ADL).
+		template<typename T> [[nodiscard]] T get() const;
+
 		// Serialize this value (used by KVObject::serialize).
 		void serialize(IndentedTextWriter& w) const;
 	};
@@ -549,9 +554,9 @@ namespace KeyValue3
 			return items_.empty();
 		}
 		[[nodiscard]] bool            has(std::string_view name) const noexcept;
-		[[nodiscard]] const KVValue*  try_get(std::string_view name) const noexcept;
-		[[nodiscard]] const KVValue&  at(std::string_view name) const;
-		[[nodiscard]] const KVValue&  at(std::size_t index) const;
+		[[nodiscard]] const KVValue* try_get(std::string_view name) const noexcept;
+		[[nodiscard]] const KVValue& at(std::string_view name) const;
+		[[nodiscard]] const KVValue& at(std::size_t index) const;
 
 		[[nodiscard]] const KVValue& operator[](std::string_view name)  const
 		{
@@ -561,6 +566,11 @@ namespace KeyValue3
 		{
 			return at(index);
 		}
+
+		// Typed extraction from this object as a whole.
+	// get<UserStruct>() calls from_kv3(*this, result) via ADL.
+	// get<bool/int/double/string>() is also supported but unusual on objects.
+		template<typename T> [[nodiscard]] T get() const;
 
 		// ── iteration ────────────────────────────────────────────
 		[[nodiscard]] Items::const_iterator begin()  const noexcept
@@ -1618,6 +1628,205 @@ namespace KeyValue3
 	};
 
 	// ============================================================
+	//  Struct serialization helpers
+	//  (Similar design to nlohmann/json: ADL to_kv3 / from_kv3)
+	// ============================================================
+
+	namespace detail
+	{
+
+		// ── Container type traits ─────────────────────────────────────
+		template<typename> struct is_std_vector : std::false_type
+		{
+		};
+		template<typename T, typename A>
+		struct is_std_vector<std::vector<T, A>> : std::true_type
+		{
+		};
+
+		template<typename> struct is_std_array : std::false_type
+		{
+		};
+		template<typename T, std::size_t N>
+		struct is_std_array<std::array<T, N>> : std::true_type
+		{
+		};
+
+		// ── kv3_extract<T> : KVValue -> T ────────────────────────────
+		// Primary dispatch. Selects the right extraction strategy at compile-time.
+		template<typename T>
+		[[nodiscard]] T kv3_extract(const KVValue& v)
+		{
+			if constexpr (std::is_same_v<std::remove_cv_t<T>, bool>)
+				return v.as_bool();
+			else if constexpr (std::is_integral_v<T>)
+				return static_cast<T>(v.as_int64());
+			else if constexpr (std::is_floating_point_v<T>)
+				return static_cast<T>(v.as_double());
+			else if constexpr (std::is_same_v<std::decay_t<T>, std::string>)
+				return v.as_string();
+			else if constexpr (std::is_same_v<std::remove_cv_t<T>, BinaryBlob>)
+				return v.as_blob();
+			else if constexpr (is_std_vector<T>::value)
+			{
+				using Elem = typename T::value_type;
+				T result;
+				result.reserve(v.as_object().size());
+				for (const auto& [k, item] : v.as_object())
+					result.push_back(kv3_extract<Elem>(item));
+				return result;
+			}
+			else if constexpr (is_std_array<T>::value)
+			{
+				using Elem = typename T::value_type;
+				T result{};
+				const auto& arr = v.as_object();
+				for (std::size_t i = 0; i < result.size() && i < arr.size(); ++i)
+					result[i] = kv3_extract<Elem>(arr[i]);
+				return result;
+			}
+			else
+			{
+				// User-defined type: resolved via ADL at instantiation time.
+				// The user must provide: from_kv3(const KVObject&, T&)
+				T result{};
+				from_kv3(v.as_object(), result);
+				return result;
+			}
+		}
+
+		// ── kv3_make<T> : T -> KVValue ────────────────────────────────
+		template<typename T>
+		[[nodiscard]] KVValue kv3_make(const T& val)
+		{
+			if constexpr (std::is_same_v<std::remove_cv_t<T>, bool>)
+				return KVValue::make_bool(val);
+			else if constexpr (std::is_integral_v<T>)
+				return KVValue::make_int64(static_cast<std::int64_t>(val));
+			else if constexpr (std::is_floating_point_v<T>)
+				return KVValue::make_double(static_cast<double>(val));
+			else if constexpr (std::is_same_v<std::decay_t<T>, std::string>)
+				return KVValue::make_string(val);
+			else if constexpr (std::is_convertible_v<T, std::string_view>)
+				return KVValue::make_string(std::string(static_cast<std::string_view>(val)));
+			else if constexpr (std::is_same_v<std::remove_cv_t<T>, BinaryBlob>)
+				return KVValue::make_blob(val);
+			else if constexpr (is_std_vector<T>::value || is_std_array<T>::value)
+			{
+				KVObject arr(std::nullopt, true, val.size());
+				for (const auto& item : val)
+					arr.push(kv3_make(item));
+				return KVValue::make_object(std::move(arr), true);
+			}
+			else
+			{
+				// User-defined type: resolved via ADL at instantiation time.
+				// The user must provide: to_kv3(KVObject&, const T&)
+				KVObject obj;
+				to_kv3(obj, val);
+				return KVValue::make_object(std::move(obj), false);
+			}
+		}
+
+	} // namespace detail
+
+	// ── KVValue::get<T>() implementation ─────────────────────────
+	template<typename T>
+	inline T KVValue::get() const
+	{
+		return detail::kv3_extract<T>(*this);
+	}
+
+	// ── KVObject::get<T>() implementation ─────────────────────────
+	// Calls from_kv3(*this, result) via ADL; works with user-defined types.
+	template<typename T>
+	inline T KVObject::get() const
+	{
+		T result{};
+		from_kv3(*this, result);
+		return result;
+	}
+
+	// ── Field-level helpers (public API) ─────────────────────────
+
+	// Deserialize one named field from a KVObject.
+	// If the key is absent, 'out' is left unchanged (preserves default values).
+	template<typename T>
+	inline void kv3_from_field(const KVObject& obj, std::string_view name, T& out)
+	{
+		if (const KVValue* v = obj.try_get(name); v)
+			out = detail::kv3_extract<T>(*v);
+	}
+
+	// Serialize one named field into a KVObject.
+	template<typename T>
+	inline void kv3_to_field(KVObject& obj, std::string_view name, const T& in)
+	{
+		obj.set(name, detail::kv3_make(in));
+	}
+
+	// C-style array overloads: float[3], int[12], etc.
+	// The reference-to-array parameter prevents decay to T*, so T and N are deduced correctly.
+	template<typename T, std::size_t N>
+	inline void kv3_to_field(KVObject& obj, std::string_view name, const T(&in)[N])
+	{
+		KVObject arr(std::nullopt, true, N);
+		for (std::size_t i = 0; i < N; ++i)
+			arr.push(detail::kv3_make(in[i]));
+		obj.set(name, KVValue::make_object(std::move(arr), true));
+	}
+
+	template<typename T, std::size_t N>
+	inline void kv3_from_field(const KVObject& obj, std::string_view name, T(&out)[N])
+	{
+		const KVValue* v = obj.try_get(name);
+		if (!v) return;
+		const auto& arr = v->as_object();
+		const std::size_t count = std::min(N, arr.size());
+		for (std::size_t i = 0; i < count; ++i)
+			out[i] = detail::kv3_extract<T>(arr[i]);
+	}
+
+	// Reinterpret a BinaryBlob as a packed array of T and return it as
+	// std::vector<T>.  T must be trivially copyable (e.g. a plain struct of
+	// floats).  Throws std::runtime_error if the byte count is not an exact
+	// multiple of sizeof(T).
+	//
+	// Example:
+	//   struct Vec { float x, y, z; };
+	//   auto verts = KeyValue3::blob_as<Vec>(hull.m_Vertices);
+	//
+	template<typename T>
+	[[nodiscard]] inline std::vector<T> blob_as(const BinaryBlob& blob)
+	{
+		static_assert(std::is_trivially_copyable_v<T>,
+					  "blob_as<T>: T must be trivially copyable");
+
+		const auto blob_size = blob.size();
+		constexpr auto element_size = sizeof(T);
+		constexpr auto element_align = alignof(T);
+
+		if (blob_size == 0) return {};
+
+		if (blob_size % element_size != 0)
+		{
+			throw std::runtime_error(
+				"blob_as: blob size (" + std::to_string(blob_size) +
+				") is not a multiple of sizeof(T) (" +
+				std::to_string(element_size) + ")");
+		}
+
+		auto bytes = std::span<const std::byte>(
+			reinterpret_cast<const std::byte*>(blob.data()),
+			blob_size
+		);
+
+		return std::vector<T>(
+			reinterpret_cast<const T*>(bytes.data()),
+			reinterpret_cast<const T*>(bytes.data() + bytes.size())
+		);
+	}
+	// ============================================================
 	//  Range helpers (ADL-findable begin/end on KVValue)
 	// ============================================================
 	[[nodiscard]] inline KVObject::Items::const_iterator begin(const KVValue& v)
@@ -1635,4 +1844,219 @@ namespace KeyValue3
 
 } // namespace KeyValue3
 
-#endif __KEYVALUE_3_H__
+// ============================================================
+//  Struct serialization macros
+//  Analogous to nlohmann/json's NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE.
+//
+//  KV3_DEFINE_TYPE_NON_INTRUSIVE(MyStruct, field1, field2, ...)
+//    - Place in the SAME namespace as MyStruct (or global namespace).
+//    - Generates free functions to_kv3 / from_kv3 found via ADL.
+//
+//  KV3_DEFINE_TYPE_INTRUSIVE(MyStruct, field1, field2, ...)
+//    - Place INSIDE the struct/class definition.
+//    - Generates friend functions so private members are accessible.
+//
+//  KV3_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT / _INTRUSIVE_WITH_DEFAULT
+//    - Same as above; fields absent in the KV3 data keep their default
+//      values (default-construction or member initializers).
+// ============================================================
+
+#define KV3_TO_FIELD_(f)   ::KeyValue3::kv3_to_field(kv3_obj_, #f, x.f);
+#define KV3_FROM_FIELD_(f) ::KeyValue3::kv3_from_field(kv3_obj_, #f, x.f);
+
+#define KV3_EXPAND(x) x
+
+#define KV3_PASTE1(fn, a1)              fn(a1)
+#define KV3_PASTE2(fn, a1, ...)         fn(a1) KV3_EXPAND(KV3_PASTE1(fn, __VA_ARGS__))
+#define KV3_PASTE3(fn, a1, ...)         fn(a1) KV3_EXPAND(KV3_PASTE2(fn, __VA_ARGS__))
+#define KV3_PASTE4(fn, a1, ...)         fn(a1) KV3_EXPAND(KV3_PASTE3(fn, __VA_ARGS__))
+#define KV3_PASTE5(fn, a1, ...)         fn(a1) KV3_EXPAND(KV3_PASTE4(fn, __VA_ARGS__))
+#define KV3_PASTE6(fn, a1, ...)         fn(a1) KV3_EXPAND(KV3_PASTE5(fn, __VA_ARGS__))
+#define KV3_PASTE7(fn, a1, ...)         fn(a1) KV3_EXPAND(KV3_PASTE6(fn, __VA_ARGS__))
+#define KV3_PASTE8(fn, a1, ...)         fn(a1) KV3_EXPAND(KV3_PASTE7(fn, __VA_ARGS__))
+#define KV3_PASTE9(fn, a1, ...)         fn(a1) KV3_EXPAND(KV3_PASTE8(fn, __VA_ARGS__))
+#define KV3_PASTE10(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE9(fn, __VA_ARGS__))
+#define KV3_PASTE11(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE10(fn, __VA_ARGS__))
+#define KV3_PASTE12(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE11(fn, __VA_ARGS__))
+#define KV3_PASTE13(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE12(fn, __VA_ARGS__))
+#define KV3_PASTE14(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE13(fn, __VA_ARGS__))
+#define KV3_PASTE15(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE14(fn, __VA_ARGS__))
+#define KV3_PASTE16(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE15(fn, __VA_ARGS__))
+#define KV3_PASTE17(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE16(fn, __VA_ARGS__))
+#define KV3_PASTE18(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE17(fn, __VA_ARGS__))
+#define KV3_PASTE19(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE18(fn, __VA_ARGS__))
+#define KV3_PASTE20(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE19(fn, __VA_ARGS__))
+#define KV3_PASTE21(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE20(fn, __VA_ARGS__))
+#define KV3_PASTE22(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE21(fn, __VA_ARGS__))
+#define KV3_PASTE23(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE22(fn, __VA_ARGS__))
+#define KV3_PASTE24(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE23(fn, __VA_ARGS__))
+#define KV3_PASTE25(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE24(fn, __VA_ARGS__))
+#define KV3_PASTE26(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE25(fn, __VA_ARGS__))
+#define KV3_PASTE27(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE26(fn, __VA_ARGS__))
+#define KV3_PASTE28(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE27(fn, __VA_ARGS__))
+#define KV3_PASTE29(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE28(fn, __VA_ARGS__))
+#define KV3_PASTE30(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE29(fn, __VA_ARGS__))
+#define KV3_PASTE31(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE30(fn, __VA_ARGS__))
+#define KV3_PASTE32(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE31(fn, __VA_ARGS__))
+#define KV3_PASTE33(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE32(fn, __VA_ARGS__))
+#define KV3_PASTE34(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE33(fn, __VA_ARGS__))
+#define KV3_PASTE35(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE34(fn, __VA_ARGS__))
+#define KV3_PASTE36(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE35(fn, __VA_ARGS__))
+#define KV3_PASTE37(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE36(fn, __VA_ARGS__))
+#define KV3_PASTE38(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE37(fn, __VA_ARGS__))
+#define KV3_PASTE39(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE38(fn, __VA_ARGS__))
+#define KV3_PASTE40(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE39(fn, __VA_ARGS__))
+#define KV3_PASTE41(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE40(fn, __VA_ARGS__))
+#define KV3_PASTE42(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE41(fn, __VA_ARGS__))
+#define KV3_PASTE43(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE42(fn, __VA_ARGS__))
+#define KV3_PASTE44(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE43(fn, __VA_ARGS__))
+#define KV3_PASTE45(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE44(fn, __VA_ARGS__))
+#define KV3_PASTE46(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE45(fn, __VA_ARGS__))
+#define KV3_PASTE47(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE46(fn, __VA_ARGS__))
+#define KV3_PASTE48(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE47(fn, __VA_ARGS__))
+#define KV3_PASTE49(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE48(fn, __VA_ARGS__))
+#define KV3_PASTE50(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE49(fn, __VA_ARGS__))
+#define KV3_PASTE51(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE50(fn, __VA_ARGS__))
+#define KV3_PASTE52(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE51(fn, __VA_ARGS__))
+#define KV3_PASTE53(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE52(fn, __VA_ARGS__))
+#define KV3_PASTE54(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE53(fn, __VA_ARGS__))
+#define KV3_PASTE55(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE54(fn, __VA_ARGS__))
+#define KV3_PASTE56(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE55(fn, __VA_ARGS__))
+#define KV3_PASTE57(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE56(fn, __VA_ARGS__))
+#define KV3_PASTE58(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE57(fn, __VA_ARGS__))
+#define KV3_PASTE59(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE58(fn, __VA_ARGS__))
+#define KV3_PASTE60(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE59(fn, __VA_ARGS__))
+#define KV3_PASTE61(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE60(fn, __VA_ARGS__))
+#define KV3_PASTE62(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE61(fn, __VA_ARGS__))
+#define KV3_PASTE63(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE62(fn, __VA_ARGS__))
+#define KV3_PASTE64(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE63(fn, __VA_ARGS__))
+#define KV3_PASTE65(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE64(fn, __VA_ARGS__))
+#define KV3_PASTE66(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE65(fn, __VA_ARGS__))
+#define KV3_PASTE67(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE66(fn, __VA_ARGS__))
+#define KV3_PASTE68(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE67(fn, __VA_ARGS__))
+#define KV3_PASTE69(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE68(fn, __VA_ARGS__))
+#define KV3_PASTE70(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE69(fn, __VA_ARGS__))
+#define KV3_PASTE71(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE70(fn, __VA_ARGS__))
+#define KV3_PASTE72(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE71(fn, __VA_ARGS__))
+#define KV3_PASTE73(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE72(fn, __VA_ARGS__))
+#define KV3_PASTE74(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE73(fn, __VA_ARGS__))
+#define KV3_PASTE75(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE74(fn, __VA_ARGS__))
+#define KV3_PASTE76(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE75(fn, __VA_ARGS__))
+#define KV3_PASTE77(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE76(fn, __VA_ARGS__))
+#define KV3_PASTE78(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE77(fn, __VA_ARGS__))
+#define KV3_PASTE79(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE78(fn, __VA_ARGS__))
+#define KV3_PASTE80(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE79(fn, __VA_ARGS__))
+#define KV3_PASTE81(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE80(fn, __VA_ARGS__))
+#define KV3_PASTE82(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE81(fn, __VA_ARGS__))
+#define KV3_PASTE83(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE82(fn, __VA_ARGS__))
+#define KV3_PASTE84(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE83(fn, __VA_ARGS__))
+#define KV3_PASTE85(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE84(fn, __VA_ARGS__))
+#define KV3_PASTE86(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE85(fn, __VA_ARGS__))
+#define KV3_PASTE87(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE86(fn, __VA_ARGS__))
+#define KV3_PASTE88(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE87(fn, __VA_ARGS__))
+#define KV3_PASTE89(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE88(fn, __VA_ARGS__))
+#define KV3_PASTE90(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE89(fn, __VA_ARGS__))
+#define KV3_PASTE91(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE90(fn, __VA_ARGS__))
+#define KV3_PASTE92(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE91(fn, __VA_ARGS__))
+#define KV3_PASTE93(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE92(fn, __VA_ARGS__))
+#define KV3_PASTE94(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE93(fn, __VA_ARGS__))
+#define KV3_PASTE95(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE94(fn, __VA_ARGS__))
+#define KV3_PASTE96(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE95(fn, __VA_ARGS__))
+#define KV3_PASTE97(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE96(fn, __VA_ARGS__))
+#define KV3_PASTE98(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE97(fn, __VA_ARGS__))
+#define KV3_PASTE99(fn, a1, ...)        fn(a1) KV3_EXPAND(KV3_PASTE98(fn, __VA_ARGS__))
+#define KV3_PASTE100(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE99(fn, __VA_ARGS__))
+#define KV3_PASTE101(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE100(fn, __VA_ARGS__))
+#define KV3_PASTE102(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE101(fn, __VA_ARGS__))
+#define KV3_PASTE103(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE102(fn, __VA_ARGS__))
+#define KV3_PASTE104(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE103(fn, __VA_ARGS__))
+#define KV3_PASTE105(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE104(fn, __VA_ARGS__))
+#define KV3_PASTE106(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE105(fn, __VA_ARGS__))
+#define KV3_PASTE107(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE106(fn, __VA_ARGS__))
+#define KV3_PASTE108(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE107(fn, __VA_ARGS__))
+#define KV3_PASTE109(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE108(fn, __VA_ARGS__))
+#define KV3_PASTE110(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE109(fn, __VA_ARGS__))
+#define KV3_PASTE111(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE110(fn, __VA_ARGS__))
+#define KV3_PASTE112(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE111(fn, __VA_ARGS__))
+#define KV3_PASTE113(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE112(fn, __VA_ARGS__))
+#define KV3_PASTE114(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE113(fn, __VA_ARGS__))
+#define KV3_PASTE115(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE114(fn, __VA_ARGS__))
+#define KV3_PASTE116(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE115(fn, __VA_ARGS__))
+#define KV3_PASTE117(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE116(fn, __VA_ARGS__))
+#define KV3_PASTE118(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE117(fn, __VA_ARGS__))
+#define KV3_PASTE119(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE118(fn, __VA_ARGS__))
+#define KV3_PASTE120(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE119(fn, __VA_ARGS__))
+#define KV3_PASTE121(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE120(fn, __VA_ARGS__))
+#define KV3_PASTE122(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE121(fn, __VA_ARGS__))
+#define KV3_PASTE123(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE122(fn, __VA_ARGS__))
+#define KV3_PASTE124(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE123(fn, __VA_ARGS__))
+#define KV3_PASTE125(fn, a1, ...)       fn(a1) KV3_EXPAND(KV3_PASTE124(fn, __VA_ARGS__))
+
+// MSVC limits macro definitions to 127 named parameters (C/C++ standard minimum).
+// KV3_PASTE_SELECT_N uses 125 positional slots + N + ... = 127 total, which is the maximum.
+#define KV3_PASTE_SELECT_N(                                                          \
+    _1,   _2,   _3,   _4,   _5,   _6,   _7,   _8,   _9,   _10,                     \
+    _11,  _12,  _13,  _14,  _15,  _16,  _17,  _18,  _19,  _20,                     \
+    _21,  _22,  _23,  _24,  _25,  _26,  _27,  _28,  _29,  _30,                     \
+    _31,  _32,  _33,  _34,  _35,  _36,  _37,  _38,  _39,  _40,                     \
+    _41,  _42,  _43,  _44,  _45,  _46,  _47,  _48,  _49,  _50,                     \
+    _51,  _52,  _53,  _54,  _55,  _56,  _57,  _58,  _59,  _60,                     \
+    _61,  _62,  _63,  _64,  _65,  _66,  _67,  _68,  _69,  _70,                     \
+    _71,  _72,  _73,  _74,  _75,  _76,  _77,  _78,  _79,  _80,                     \
+    _81,  _82,  _83,  _84,  _85,  _86,  _87,  _88,  _89,  _90,                     \
+    _91,  _92,  _93,  _94,  _95,  _96,  _97,  _98,  _99,  _100,                    \
+    _101, _102, _103, _104, _105, _106, _107, _108, _109, _110,                     \
+    _111, _112, _113, _114, _115, _116, _117, _118, _119, _120,                     \
+    _121, _122, _123, _124, _125, N, ...) N
+
+#define KV3_PASTE(fn, ...)                                                           \
+    KV3_EXPAND(KV3_PASTE_SELECT_N(__VA_ARGS__,                                      \
+        KV3_PASTE125, KV3_PASTE124, KV3_PASTE123, KV3_PASTE122,                     \
+        KV3_PASTE121, KV3_PASTE120, KV3_PASTE119, KV3_PASTE118,                     \
+        KV3_PASTE117, KV3_PASTE116, KV3_PASTE115, KV3_PASTE114,                     \
+        KV3_PASTE113, KV3_PASTE112, KV3_PASTE111, KV3_PASTE110,                     \
+        KV3_PASTE109, KV3_PASTE108, KV3_PASTE107, KV3_PASTE106,                     \
+        KV3_PASTE105, KV3_PASTE104, KV3_PASTE103, KV3_PASTE102,                     \
+        KV3_PASTE101, KV3_PASTE100, KV3_PASTE99,  KV3_PASTE98,                      \
+        KV3_PASTE97,  KV3_PASTE96,  KV3_PASTE95,  KV3_PASTE94,                      \
+        KV3_PASTE93,  KV3_PASTE92,  KV3_PASTE91,  KV3_PASTE90,                      \
+        KV3_PASTE89,  KV3_PASTE88,  KV3_PASTE87,  KV3_PASTE86,                      \
+        KV3_PASTE85,  KV3_PASTE84,  KV3_PASTE83,  KV3_PASTE82,                      \
+        KV3_PASTE81,  KV3_PASTE80,  KV3_PASTE79,  KV3_PASTE78,                      \
+        KV3_PASTE77,  KV3_PASTE76,  KV3_PASTE75,  KV3_PASTE74,                      \
+        KV3_PASTE73,  KV3_PASTE72,  KV3_PASTE71,  KV3_PASTE70,                      \
+        KV3_PASTE69,  KV3_PASTE68,  KV3_PASTE67,  KV3_PASTE66,                      \
+        KV3_PASTE65,  KV3_PASTE64,  KV3_PASTE63,  KV3_PASTE62,                      \
+        KV3_PASTE61,  KV3_PASTE60,  KV3_PASTE59,  KV3_PASTE58,                      \
+        KV3_PASTE57,  KV3_PASTE56,  KV3_PASTE55,  KV3_PASTE54,                      \
+        KV3_PASTE53,  KV3_PASTE52,  KV3_PASTE51,  KV3_PASTE50,                      \
+        KV3_PASTE49,  KV3_PASTE48,  KV3_PASTE47,  KV3_PASTE46,                      \
+        KV3_PASTE45,  KV3_PASTE44,  KV3_PASTE43,  KV3_PASTE42,                      \
+        KV3_PASTE41,  KV3_PASTE40,  KV3_PASTE39,  KV3_PASTE38,                      \
+        KV3_PASTE37,  KV3_PASTE36,  KV3_PASTE35,  KV3_PASTE34,                      \
+        KV3_PASTE33,  KV3_PASTE32,  KV3_PASTE31,  KV3_PASTE30,                      \
+        KV3_PASTE29,  KV3_PASTE28,  KV3_PASTE27,  KV3_PASTE26,                      \
+        KV3_PASTE25,  KV3_PASTE24,  KV3_PASTE23,  KV3_PASTE22,                      \
+        KV3_PASTE21,  KV3_PASTE20,  KV3_PASTE19,  KV3_PASTE18,                      \
+        KV3_PASTE17,  KV3_PASTE16,  KV3_PASTE15,  KV3_PASTE14,                      \
+        KV3_PASTE13,  KV3_PASTE12,  KV3_PASTE11,  KV3_PASTE10,                      \
+        KV3_PASTE9,   KV3_PASTE8,   KV3_PASTE7,   KV3_PASTE6,                       \
+        KV3_PASTE5,   KV3_PASTE4,   KV3_PASTE3,   KV3_PASTE2,   KV3_PASTE1          \
+    )(fn, __VA_ARGS__))
+
+#define KV3_DEFINE_TYPE_NON_INTRUSIVE(Type, ...)                                   \
+    inline void to_kv3(::KeyValue3::KVObject& kv3_obj_, const Type& x)            \
+    { KV3_PASTE(KV3_TO_FIELD_, __VA_ARGS__) }                                      \
+    inline void from_kv3(const ::KeyValue3::KVObject& kv3_obj_, Type& x)          \
+    { KV3_PASTE(KV3_FROM_FIELD_, __VA_ARGS__) }
+
+#define KV3_DEFINE_TYPE_INTRUSIVE(Type, ...)                                       \
+    friend void to_kv3(::KeyValue3::KVObject& kv3_obj_, const Type& x)            \
+    { KV3_PASTE(KV3_TO_FIELD_, __VA_ARGS__) }                                      \
+    friend void from_kv3(const ::KeyValue3::KVObject& kv3_obj_, Type& x)          \
+    { KV3_PASTE(KV3_FROM_FIELD_, __VA_ARGS__) }
+
+#define KV3_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT KV3_DEFINE_TYPE_NON_INTRUSIVE
+#define KV3_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT     KV3_DEFINE_TYPE_INTRUSIVE
+
+#endif // __KEYVALUE_3_H__
